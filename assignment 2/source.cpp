@@ -29,8 +29,9 @@
 //  Internally every date is converted to a plain integer "day number"
 //  (days since 1970-01-01), so all the graph / BFS / heap code still works
 //  with simple integer arithmetic.  Numbers are turned back into
-//  YYYY-MM-DD only when printed or saved.  "Today" starts as the computer's
-//  date; the "Set today" menu option lets you pretend it is another date.
+//  YYYY-MM-DD only when printed or saved.  "Today" is ALWAYS the computer's
+//  date: it is read from the system clock every time the menu is shown, and the
+//  user cannot change it.
 // =============================================================================
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -198,7 +199,8 @@ enum Result {
     ERR_DUPLICATE,       // same dependency / same title already exists
     ERR_CYCLE,           // dependency would create a circular chain
     ERR_ALREADY_DONE,    // task is already completed
-    ERR_PREREQ_PENDING   // a prerequisite is not finished yet
+    ERR_PREREQ_PENDING,  // a prerequisite is not finished yet
+    ERR_NO_LINK          // that dependency does not exist
 };
 
 // Human-readable text for each result code
@@ -212,6 +214,7 @@ const char* describe(Result r) {
     case ERR_CYCLE:          return "Rejected: that would create a circular dependency.";
     case ERR_ALREADY_DONE:   return "That task is already completed.";
     case ERR_PREREQ_PENDING: return "A prerequisite is not finished yet.";
+    case ERR_NO_LINK:        return "That dependency does not exist.";
     }
     return "?";
 }
@@ -301,6 +304,20 @@ public:
         EdgeNode* e = new EdgeNode{ v, nullptr };
         if (tail_[u]) tail_[u]->next = e; else head_[u] = e;
         tail_[u] = e;
+    }
+    // Remove the edge u -> v if it exists. Walk the list with a pointer to the PREVIOUS
+    // node, so the list can be re-linked around the node being deleted. If the deleted
+    // node was the last one, tail_[u] must step back to the previous node. O(deg(u)).
+    bool removeEdge(int u, int v) {
+        EdgeNode* prev = nullptr;
+        for (EdgeNode* e = head_[u]; e; prev = e, e = e->next) {
+            if (e->to != v) continue;
+            if (prev) prev->next = e->next; else head_[u] = e->next;   // bypass e
+            if (tail_[u] == e) tail_[u] = prev;                         // e was the tail
+            delete e;
+            return true;
+        }
+        return false;
     }
     const EdgeNode* first(int u) const { return head_[u]; }
     bool hasEdge(int u, int v) const {
@@ -465,6 +482,31 @@ public:
         return OK;
     }
 
+    // ---- OPERATION 2b: remove / replace a dependency ----------------------------
+    // Removing an edge from a DAG can never create a loop, so no cycle check is needed.
+    // Both lists are updated: out_[prereq] loses 'dependent' and in_[dependent] loses 'prereq'.
+    Result removeDependency(int prereq, int dependent) {
+        if (!validId(prereq) || !validId(dependent)) return ERR_BAD_ID;
+        if (!out_.hasEdge(prereq, dependent)) return ERR_NO_LINK;
+        out_.removeEdge(prereq, dependent);
+        in_.removeEdge(dependent, prereq);
+        return OK;
+    }
+
+    // Replace one dependency with another. The new link IS validated (cycle, duplicate,
+    // pending prerequisite...). If it is rejected, the old link is put back, so a failed
+    // replace never leaves the graph changed.
+    Result replaceDependency(int oldPrereq, int oldDependent, int newPrereq, int newDependent) {
+        Result r = removeDependency(oldPrereq, oldDependent);
+        if (r != OK) return r;
+        r = addDependency(newPrereq, newDependent);
+        if (r != OK) {                                   // undo
+            out_.addEdge(oldPrereq, oldDependent);
+            in_.addEdge(oldDependent, oldPrereq);
+        }
+        return r;
+    }
+
     // ---- BFS reachability with early exit: can we walk from 'from' to 'to'? ----
     bool reaches(int from, int to) const {
         if (from == to) return true;
@@ -540,6 +582,27 @@ public:
     // ---- Earliest-start schedule in dependency order (Kahn's algorithm) -----------
     // delayedTask/delay: pretend that task starts 'delay' days late.
     // Completed tasks count as finished "today" and never hold anything up.
+    // Layer of every task = length of the longest chain of prerequisites above it
+    // (layer 0 = needs nothing). It is the same Kahn loop as computeSchedule(), but
+    // instead of dates it records "my layer = 1 + the deepest layer among my prerequisites".
+    // No two tasks in one layer depend on each other, because every edge goes down a layer.
+    Vec<int> dependencyLevels() const {
+        int n = tasks_.size();
+        Vec<int> level; level.assign(n, 0);
+        Vec<int> indeg; indeg.assign(n, 0);
+        for (int v = 0; v < n; v++) indeg[v] = in_.degree(v);
+        IntQueue q;
+        for (int v = 0; v < n; v++) if (indeg[v] == 0) q.push(v);
+        while (!q.empty()) {
+            int u = q.pop();
+            for (const EdgeNode* e = out_.first(u); e; e = e->next) {
+                if (level[u] + 1 > level[e->to]) level[e->to] = level[u] + 1;
+                if (--indeg[e->to] == 0) q.push(e->to);
+            }
+        }
+        return level;
+    }
+
     Schedule computeSchedule(int delayedTask = -1, int delay = 0) const {
         int n = tasks_.size();
         Schedule s;
@@ -627,6 +690,96 @@ public:
 // -----------------------------------------------------------------------------
 //  SECTION 5 - PRINTING HELPERS
 // -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+//  DEPENDENCY GRAPH VIEW (text drawing of the DAG)
+//  Part A walks the graph with a depth-first traversal and draws it as a tree:
+//  each arrow means "must be finished before". A task that has several prerequisites
+//  is reachable by several paths, so after its first appearance it is marked
+//  "(shown above)" instead of being drawn again.
+//  Part B groups tasks into layers using the Kahn-style levels above.
+// -----------------------------------------------------------------------------
+void setStatusColor(const DeadlineGraph& g, int id) {
+    if (g.task(id).done) setColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    else if (g.isEligible(id)) setColor(FOREGROUND_GREEN);
+    else setColor(FOREGROUND_RED | FOREGROUND_INTENSITY);
+}
+
+const char* statusText(const DeadlineGraph& g, int id) {
+    return g.task(id).done ? "DONE" : (g.isEligible(id) ? "READY" : "BLOCKED");
+}
+
+void printDepTree(const DeadlineGraph& g, int id, const string& prefix, bool isRoot, bool isLast,
+                  Vec<char>& shown, int depth) {
+    const Task& t = g.task(id);
+    cout << "  " << prefix;
+    if (!isRoot) cout << (isLast ? "\\--> " : "+--> ");
+    bool again = shown[id] != 0;
+    if (again) {
+        cout << t.title << "  (shown above)" << endl;       // diamond: already drawn via another path
+        return;
+    }
+    shown[id] = 1;
+    setStatusColor(g, id);
+    cout << t.title << "  [" << statusText(g, id) << ", due " << formatDate(t.deadline) << "]" << endl;
+    resetColor();
+    if (depth >= 40) return;                                  // safety limit for very long chains
+    string childPrefix = prefix + (isRoot ? "" : (isLast ? "     " : "|    "));
+    const EdgeNode* e = g.dependents().first(id);
+    while (e) {
+        const EdgeNode* nxt = e->next;
+        printDepTree(g, e->to, childPrefix, false, nxt == nullptr, shown, depth + 1);
+        e = nxt;
+    }
+}
+
+void printDependencyGraph(const DeadlineGraph& g) {
+    printTitle("DEPENDENCY GRAPH");
+    int n = g.taskCount(), edges = 0;
+    for (int v = 0; v < n; v++) edges += g.prerequisites().degree(v);
+    Vec<int> level = g.dependencyLevels();
+    int maxLevel = 0;
+    for (int v = 0; v < n; v++) if (level[v] > maxLevel) maxLevel = level[v];
+    cout << "  Tasks: " << n << "   Dependencies: " << edges
+         << "   Longest chain: " << (maxLevel + 1) << " task(s)" << endl << endl;
+
+    if (edges == 0) {
+        cout << "  No dependencies yet. Use option 2 to connect tasks." << endl;
+        return;
+    }
+
+    cout << "  A) Dependency tree  (an arrow means: must be finished BEFORE)" << endl;
+    printLine('-', 68);
+    Vec<char> shown; shown.assign(n, 0);
+    for (int v = 0; v < n; v++) {                              // roots: tasks that need nothing but have dependents
+        if (g.prerequisites().first(v) == nullptr && g.dependents().first(v) != nullptr)
+            printDepTree(g, v, "", true, true, shown, 0);
+    }
+    string alone;                                              // tasks with no links at all
+    for (int v = 0; v < n; v++)
+        if (g.prerequisites().first(v) == nullptr && g.dependents().first(v) == nullptr)
+            alone += (alone.empty() ? "" : ", ") + g.task(v).title;
+    if (!alone.empty()) cout << "  Not linked to anything: " << alone << endl;
+    printLine('-', 68);
+
+    cout << endl << "  B) Layers  (layer 0 needs nothing; no task depends on another in its own layer)" << endl;
+    printLine('-', 68);
+    for (int L = 0; L <= maxLevel; L++) {
+        cout << "  Layer " << L << ": ";
+        bool first = true;
+        for (int v = 0; v < n; v++) {
+            if (level[v] != L) continue;
+            if (!first) cout << ", ";
+            first = false;
+            setStatusColor(g, v);
+            cout << g.task(v).title;
+            resetColor();
+        }
+        cout << endl;
+    }
+    printLine('-', 68);
+    cout << "  Colors: green = READY or DONE, red = BLOCKED" << endl;
+}
+
 void printSchedule(const DeadlineGraph& g) {
     Schedule s = g.computeSchedule();
     printTitle("TASKS AND DEADLINE SCHEDULE");
@@ -1125,7 +1278,11 @@ void userSession(const string& user) {
     if (skipped > 0) printError(to_string(skipped) + " damaged line(s) in your save file were skipped.");
 
     while (!inputClosed) {
+        // "Today" always comes from the computer's clock. It is re-read every time the
+        // menu is shown, so the date also moves on if the program is left open past midnight.
+        g.setToday(systemToday());
         printTitle("YOUR DEADLINE WORKSPACE  |  " + user);
+        cout << "  Today: " << formatDate(g.today()) << "  (from your computer's clock)" << endl << endl;
         setColor(FOREGROUND_GREEN | FOREGROUND_INTENSITY);
         cout << "   [1]  Add a task" << endl;
         cout << "   [2]  Add a dependency" << endl;
@@ -1133,12 +1290,13 @@ void userSession(const string& user) {
         cout << "   [4]  Simulate a delay (domino effect)" << endl;
         cout << "   [5]  Recommend what to work on next" << endl;
         cout << "   [6]  View tasks and schedule" << endl;
-        cout << "   [7]  Set today's date" << endl;
-        cout << "   [8]  Edit a task" << endl;
-        cout << "   [9]  Log out" << endl;
+        cout << "   [7]  Edit a task" << endl;
+        cout << "   [8]  Change or remove a dependency" << endl;
+        cout << "   [9]  View dependency graph" << endl;
+        cout << "   [10] Log out" << endl;
         resetColor();
         printLine('-');
-        int choice = askInt("  Select an option (1-9): ", 1, 9);
+        int choice = askInt("  Select an option (1-10): ", 1, 10);
         if (inputClosed) break;
 
         if (choice == 1) {
@@ -1195,16 +1353,6 @@ void userSession(const string& user) {
             else printSchedule(g);
         }
         else if (choice == 7) {
-            cout << "  Today is currently " << formatDate(g.today()) << "." << endl;
-            string s = ask("  New date (YYYY-MM-DD, or press Enter for the real date): ");
-            if (inputClosed) break;
-            int d;
-            if (s.empty()) g.setToday(systemToday());
-            else if (parseDate(s, d)) g.setToday(d);
-            else { printError("Not a valid date. Use YYYY-MM-DD, for example 2026-12-15."); continue; }
-            cout << "  Today is now " << formatDate(g.today()) << "." << endl;
-        }
-        else if (choice == 8) {
             if (g.taskCount() == 0) { cout << "  No tasks yet. Use option 1 to add one." << endl; continue; }
             printSchedule(g);
             int id = askTask(g, "  Task to edit - id or title: ");
@@ -1241,6 +1389,57 @@ void userSession(const string& user) {
             }
             else if (r == ERR_DUPLICATE) printError("Another task already uses that title.");
             else printError("Those values are not allowed (the new deadline cannot be before today).");
+        }
+        else if (choice == 8) {
+            // Collect every dependency (one per edge of out_) so the user can pick one by number
+            Vec<int> from, to;
+            for (int u = 0; u < g.taskCount(); u++)
+                for (const EdgeNode* e = g.dependents().first(u); e; e = e->next) { from.push_back(u); to.push_back(e->to); }
+            if (from.empty()) { cout << "  There are no dependencies yet. Use option 2 to add one." << endl; continue; }
+
+            printTitle("CHANGE A DEPENDENCY");
+            cout << "  Current dependencies (the first task must be finished BEFORE the second):\n" << endl;
+            for (int i = 0; i < from.size(); i++)
+                cout << "   [" << (i + 1) << "]  " << g.task(from[i]).title << "  ->  " << g.task(to[i]).title << endl;
+            cout << endl;
+            int pick = askInt("  Which dependency (0 to cancel): ", 0, from.size());
+            if (inputClosed || pick == 0) continue;
+            int a = from[pick - 1], b = to[pick - 1];
+            cout << "\n  Selected: " << g.task(a).title << "  ->  " << g.task(b).title << endl;
+            cout << "   [1]  Remove it" << endl;
+            cout << "   [2]  Replace it with a different dependency" << endl;
+            cout << "   [0]  Cancel" << endl;
+            int act = askInt("  Choose: ", 0, 2);
+            if (inputClosed || act == 0) continue;
+
+            if (act == 1) {
+                Result r = g.removeDependency(a, b);
+                if (r == OK) {
+                    printSuccess("Removed: '" + g.task(b).title + "' no longer waits for '" + g.task(a).title + "'.");
+                    autosave(g, user);
+                    cout << "\n  New schedule:" << endl;
+                    printSchedule(g);
+                }
+                else printError(describe(r));
+            }
+            else {
+                int na = askTask(g, "  New prerequisite (must be finished FIRST) - id or title: ");
+                if (na < 0) continue;
+                int nb = askTask(g, "  New dependent (needs it) - id or title: ");
+                if (nb < 0) continue;
+                Result r = g.replaceDependency(a, b, na, nb);
+                if (r == OK) {
+                    printSuccess("Replaced with: '" + g.task(nb).title + "' now depends on '" + g.task(na).title + "'.");
+                    autosave(g, user);
+                    cout << "\n  New schedule:" << endl;
+                    printSchedule(g);
+                }
+                else printError(string(describe(r)) + " Your old dependency was kept.");
+            }
+        }
+        else if (choice == 9) {
+            if (g.taskCount() == 0) cout << "  No tasks yet. Use option 1 to add one." << endl;
+            else printDependencyGraph(g);
         }
         else {
             autosave(g, user);
