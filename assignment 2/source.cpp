@@ -385,7 +385,7 @@ struct DelayReport {
 struct Recommendation { int id, score, importance, downstream, urgency; };
 
 // -----------------------------------------------------------------------------
-//  SECTION 4 - THE DEADLINE GRAPH 
+//  SECTION 4 - THE DEADLINE GRAPH (the core engine)
 //  Edge  u -> v  means  "v needs u"  (u is a prerequisite of v).
 // -----------------------------------------------------------------------------
 class DeadlineGraph {
@@ -446,6 +446,23 @@ public:
         if (title.empty() || deadline < 0 || duration < 1 || importance < 1 || importance > 5) return ADD_INVALID;
         if (findByTitle(title) != -1) return ADD_DUPLICATE;
         return pushTask(title, deadline, duration, importance, done);
+    }
+
+    // ---- OPERATION 1b: edit a task in place ------------------------------------
+    // A task's id is its position in tasks_, and both adjacency lists refer to tasks by
+    // that id. So changing the title / deadline / duration / importance here never
+    // touches the dependency graph: every link stays exactly as it was.
+    // A deadline that was left unchanged is allowed to stay in the past (an overdue
+    // task); a NEW deadline must not be before today.
+    Result editTask(int id, const string& title, int deadline, int duration, int importance) {
+        if (!validId(id)) return ERR_BAD_ID;
+        if (title.empty() || duration < 1 || importance < 1 || importance > 5) return ERR_BAD_VALUE;
+        Task& t = tasks_[id];
+        if (deadline != t.deadline && deadline < today_) return ERR_BAD_VALUE;
+        int other = findByTitle(title);
+        if (other != -1 && other != id) return ERR_DUPLICATE;    // title used by a different task
+        t.title = title; t.deadline = deadline; t.duration = duration; t.importance = importance;
+        return OK;
     }
 
     // ---- BFS reachability with early exit: can we walk from 'from' to 'to'? ----
@@ -1049,6 +1066,38 @@ int askTask(const DeadlineGraph& g, const char* prompt) {
     return id;
 }
 
+// Same as askInt, but pressing Enter keeps the current value (used when editing a task)
+int askIntKeep(const char* prompt, int lo, int hi, int current) {
+    for (;;) {
+        string s = ask(prompt);
+        if (inputClosed || s.empty()) return current;
+        if (isNumber(s)) {
+            int v = atoi(s.c_str());
+            if (v >= lo && v <= hi) return v;
+        }
+        cout << "  Please enter a whole number from " << lo << " to " << hi
+             << ", or press Enter to keep " << current << "." << endl;
+    }
+}
+
+// Same as askDate, but pressing Enter keeps the current date
+int askDateKeep(const char* prompt, int minDay, int current) {
+    for (;;) {
+        string s = ask(prompt);
+        if (inputClosed || s.empty()) return current;
+        int day;
+        if (!parseDate(s, day)) {
+            cout << "  Type a real date as YYYY-MM-DD (for example 2026-12-15), or press Enter to keep it." << endl;
+            continue;
+        }
+        if (day < minDay) {
+            cout << "  That date is before " << formatDate(minDay) << ". Choose a later date, or press Enter to keep the current one." << endl;
+            continue;
+        }
+        return day;
+    }
+}
+
 // Usernames: 1-20 letters, digits or underscores (also keeps file names safe)
 bool validUsername(const string& s) {
     if (s.empty() || s.size() > 20) return false;
@@ -1085,10 +1134,11 @@ void userSession(const string& user) {
         cout << "   [5]  Recommend what to work on next" << endl;
         cout << "   [6]  View tasks and schedule" << endl;
         cout << "   [7]  Set today's date" << endl;
-        cout << "   [8]  Log out" << endl;
+        cout << "   [8]  Edit a task" << endl;
+        cout << "   [9]  Log out" << endl;
         resetColor();
         printLine('-');
-        int choice = askInt("  Select an option (1-8): ", 1, 8);
+        int choice = askInt("  Select an option (1-9): ", 1, 9);
         if (inputClosed) break;
 
         if (choice == 1) {
@@ -1154,6 +1204,44 @@ void userSession(const string& user) {
             else { printError("Not a valid date. Use YYYY-MM-DD, for example 2026-12-15."); continue; }
             cout << "  Today is now " << formatDate(g.today()) << "." << endl;
         }
+        else if (choice == 8) {
+            if (g.taskCount() == 0) { cout << "  No tasks yet. Use option 1 to add one." << endl; continue; }
+            printSchedule(g);
+            int id = askTask(g, "  Task to edit - id or title: ");
+            if (id < 0) continue;
+            Task old = g.task(id);                       // copy of the current values
+            cout << "\n  Editing '" << old.title << "'. Press Enter on any line to keep its current value.\n" << endl;
+
+            string title = ask(("  Title [" + old.title + "]: ").c_str());
+            if (inputClosed) break;
+            if (title.empty()) title = old.title;
+            if (title.size() > 40 || title.find(',') != string::npos) {
+                cout << "  Title must be 1-40 characters and contain no commas." << endl;
+                continue;
+            }
+            int deadline   = askDateKeep(("  Deadline [" + formatDate(old.deadline) + "] (YYYY-MM-DD, not before today): ").c_str(), g.today(), old.deadline);
+            int duration   = askIntKeep(("  Days of work needed [" + to_string(old.duration) + "] (1-365): ").c_str(), 1, 365, old.duration);
+            int importance = askIntKeep(("  Importance [" + to_string(old.importance) + "] (1-5): ").c_str(), 1, 5, old.importance);
+            if (inputClosed) break;
+
+            if (title == old.title && deadline == old.deadline && duration == old.duration && importance == old.importance) {
+                cout << "  Nothing changed." << endl;
+                continue;
+            }
+            Result r = g.editTask(id, title, deadline, duration, importance);
+            if (r == OK) {
+                printSuccess("Updated task " + to_string(id) + ".");
+                if (title != old.title)             cout << "    title:      " << old.title << "  ->  " << title << endl;
+                if (deadline != old.deadline)       cout << "    deadline:   " << formatDate(old.deadline) << "  ->  " << formatDate(deadline) << endl;
+                if (duration != old.duration)       cout << "    days:       " << old.duration << "  ->  " << duration << endl;
+                if (importance != old.importance)   cout << "    importance: " << old.importance << "  ->  " << importance << endl;
+                autosave(g, user);
+                cout << "\n  Your dependencies are unchanged. New schedule:" << endl;
+                printSchedule(g);
+            }
+            else if (r == ERR_DUPLICATE) printError("Another task already uses that title.");
+            else printError("Those values are not allowed (the new deadline cannot be before today).");
+        }
         else {
             autosave(g, user);
             printSuccess("Your tasks have been saved. You are now logged out.");
@@ -1210,8 +1298,8 @@ void loginUser() {
     if (inputClosed || name == "0") return;
 
     bool cancelled = false;
-    string pw = askPassword("  Password: ", cancelled);
-    if (cancelled) { cout << "  Login failed. Returning to the main menu." << endl; return; }
+    string pw = askPassword("  Password (characters are hidden): ", cancelled);
+    if (cancelled) { cout << "  Login cancelled. Returning to the main menu." << endl; return; }
 
     UserRecord record;
     bool valid = validUsername(name) && findUser(name, record);
@@ -1234,7 +1322,7 @@ void loginUser() {
 
     clearPassword(pw);
     if (valid) {
-        printSuccess("Login successful.");
+        printSuccess("Login successful. Loading your workspace...");
         userSession(name);
     }
     else printError("Wrong username or password.");
